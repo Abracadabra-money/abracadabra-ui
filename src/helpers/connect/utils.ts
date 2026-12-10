@@ -44,16 +44,79 @@ export const createConnectors = () => {
   ];
 };
 
-export const checkSanctionAddress = async (address: Address) => {
-  const mainnet = getViemConfigById(MAINNET_CHAIN_ID);
-  const publicClient = initPublicClient(mainnet);
+const SANCTIONS_API_TIMEOUT_MS = 5000;
 
-  const isSanctioned = await publicClient.readContract({
-    address: SANCTIONS_LIST_ADDRESS,
-    abi: sanctionAbi,
-    functionName: "isSanctioned",
-    args: [address],
-  });
+async function checkSanctionAddressViaApi(
+  address: Address,
+  rawApiUrl: string
+): Promise<boolean> {
+  let base: URL;
+  try {
+    base = new URL(rawApiUrl.trim());
+  } catch {
+    throw new Error("VITE_SANCTIONS_API_URL must be a valid https:// URL");
+  }
+  if (base.protocol !== "https:" || base.username || base.password) {
+    throw new Error(
+      "VITE_SANCTIONS_API_URL must use an https:// origin without credentials"
+    );
+  }
+  const basePath = base.pathname.replace(/\/+$/, "");
+  const endpoint = new URL(base.origin);
+  endpoint.pathname = `${basePath}/v1/check/${encodeURIComponent(address)}`;
+  endpoint.searchParams.set("only", "sanctions");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SANCTIONS_API_TIMEOUT_MS);
+  try {
+    const res = await fetch(endpoint.toString(), {
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Sanctions API returned HTTP ${res.status}`);
+    }
+    const payload = (await res.json()) as {
+      sanctions?: { complete?: unknown; status?: unknown };
+    };
+    if (payload?.sanctions?.complete !== true) {
+      throw new Error("Sanctions API response was incomplete");
+    }
+    if (payload.sanctions.status === "SANCTIONED") return true;
+    if (
+      payload.sanctions.status === "NONE" ||
+      payload.sanctions.status === "UNSANCTIONED"
+    ) {
+      return false;
+    }
+    throw new Error("Sanctions API returned an unrecognized status");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export const checkSanctionAddress = async (address: Address) => {
+  const apiUrl = import.meta.env.VITE_SANCTIONS_API_URL?.trim();
+  let isSanctioned: boolean;
+
+  if (apiUrl) {
+    isSanctioned = await checkSanctionAddressViaApi(address, apiUrl);
+  } else {
+    // Legacy Chainalysis sanctions oracle stopped updating in March 2026.
+    // Set VITE_SANCTIONS_API_URL (keyless CORS HTTPS API) or
+    // VITE_SANCTIONS_ORACLE_ADDRESS for post-March 2026 updates.
+    const mainnet = getViemConfigById(MAINNET_CHAIN_ID);
+    const publicClient = initPublicClient(mainnet);
+    const oracleAddress = (import.meta.env.VITE_SANCTIONS_ORACLE_ADDRESS?.trim() ||
+      SANCTIONS_LIST_ADDRESS) as Address;
+
+    isSanctioned = (await publicClient.readContract({
+      address: oracleAddress,
+      abi: sanctionAbi,
+      functionName: "isSanctioned",
+      args: [address],
+    })) as boolean;
+  }
 
   if (!isSanctioned) return isSanctioned;
   else await store.dispatch("notifications/new", notification.sanctionAddress);
